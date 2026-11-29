@@ -26,6 +26,11 @@ using namespace rime;
 
 namespace {
 
+template <typename StringT>
+std::string to_utf8_string(const StringT& u8string) {
+  return std::string(u8string.begin(), u8string.end());
+}
+
 class Opencc {
 public:
   //static shared_ptr<Opencc> create(const path &config_path);
@@ -195,11 +200,11 @@ namespace OpenccReg {
       auto user_path = deployer.user_data_dir;
       auto shared_path = deployer.shared_data_dir;
       try{
-        return T((user_path / "opencc" / filename).u8string());
+        return T(to_utf8_string((user_path / "opencc" / filename).u8string()));
       }
       catch(...) {
         try{
-          return T((shared_path / "opencc" / filename).u8string());
+          return T(to_utf8_string((shared_path / "opencc" / filename).u8string()));
         }
         catch(...) {
           LOG(ERROR) << " [" << user_path << "|" << shared_path << "]/opencc/"
