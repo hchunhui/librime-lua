@@ -634,7 +634,7 @@ template<typename R, typename C, typename... T, R (C::*f)(T...) noexcept>
 struct MemberWrapper<R (C::*)(T...) noexcept, f> {
   template<typename D>
   static R wrapT(D &c, T... t) {
-    return (c.*f)(t...);
+    return (static_cast<C&>(c).*f)(t...);
   }
 
   static R wrap(C &c, T... t) {
@@ -646,7 +646,7 @@ template<typename R, typename C, typename... T, R (C::*f)(T...) const noexcept>
 struct MemberWrapper<R (C::*)(T...) const noexcept, f> {
   template<typename D>
   static R wrapT(const D &c, T... t) {
-    return (c.*f)(t...);
+    return (static_cast<const C&>(c).*f)(t...);
   }
 
   static R wrap(const C &c, T... t) {
