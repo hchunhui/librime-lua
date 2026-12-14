@@ -279,7 +279,12 @@ void Lua::gc_step(int kb) {
   if (closing_) {
     return;
   }
+#if LUA_VERSION_NUM >= 505
+  // Lua 5.5 reads a size_t in bytes; earlier versions read an int in KiB.
+  lua_gc(L_, LUA_GCSTEP, kb > 0 ? static_cast<size_t>(kb) * 1024 : size_t{0});
+#else
   lua_gc(L_, LUA_GCSTEP, kb);
+#endif
 }
 
 LuaObj::LuaObj(lua_State *L, int i) : L_(L) {
