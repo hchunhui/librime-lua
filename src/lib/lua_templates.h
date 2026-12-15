@@ -2,6 +2,7 @@
 #define LIB_LUA_TEMPLATES_H_
 
 #include "lua.h"
+#include <type_traits>
 #include <typeinfo>
 #include <vector>
 #include <set>
@@ -73,6 +74,143 @@ struct LUAWRAPPER_LOCAL LuaTypeInfo {
   }
 };
 
+namespace LuaImpl {
+
+// Metatables are registered under the address of their LuaTypeInfo, so that
+// pushing and checking userdata never interns the (long) mangled type name.
+inline char kTypeFieldKey = 0;   // metatable field: const LuaTypeInfo*
+inline char kUdataCacheKey = 0;  // registry key: userdata cache
+inline char kMethodsKey = 0;     // metatable field: method table
+inline char kVarsGetKey = 0;     // metatable field: property getters
+inline char kVarsSetKey = 0;     // metatable field: property setters
+
+template <typename T>
+struct IsSharedPtr : std::false_type {};
+template <typename U>
+struct IsSharedPtr<std::shared_ptr<U>> : std::true_type {};
+
+// Pushing the same object across the boundary repeatedly would otherwise add
+// one userdata per crossing. The cache maps (type, object) to a single
+// userdata, so scripts also see stable object identity. Values are weak: an
+// entry disappears together with the last script reference. While an entry
+// exists its userdata owns the object, so a different object can never be
+// allocated at that address and returned for it.
+inline bool push_cached(lua_State *L, const LuaTypeInfo *type,
+                        const void *obj) {
+  lua_rawgetp(L, LUA_REGISTRYINDEX, &kUdataCacheKey);
+  if (lua_isnil(L, -1)) {
+    lua_pop(L, 1);
+    return false;
+  }
+  lua_rawgetp(L, -1, type);
+  if (lua_isnil(L, -1)) {
+    lua_pop(L, 2);
+    return false;
+  }
+  lua_rawgetp(L, -1, obj);
+  if (lua_isnil(L, -1)) {
+    lua_pop(L, 3);
+    return false;
+  }
+  lua_remove(L, -2);  // per-type table
+  lua_remove(L, -2);  // cache
+  return true;
+}
+
+inline void store_cached(lua_State *L, const LuaTypeInfo *type,
+                         const void *obj, int idx) {
+  idx = xlua_absindex(L, idx);
+  lua_rawgetp(L, LUA_REGISTRYINDEX, &kUdataCacheKey);
+  if (lua_isnil(L, -1)) {
+    lua_pop(L, 1);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushliteral(L, "v");
+    lua_setfield(L, -2, "__mode");
+    lua_setmetatable(L, -2);
+    lua_pushvalue(L, -1);
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &kUdataCacheKey);
+  }
+  const int cache = xlua_absindex(L, -1);
+  lua_rawgetp(L, cache, type);
+  if (lua_isnil(L, -1)) {
+    lua_pop(L, 1);
+    lua_newtable(L);
+    lua_pushvalue(L, -1);
+    lua_rawsetp(L, cache, type);
+  }
+  const int by_type = xlua_absindex(L, -1);
+  lua_pushvalue(L, idx);
+  lua_rawsetp(L, by_type, obj);
+  lua_pop(L, 2);
+}
+
+#if LUA_VERSION_NUM == 501
+// Lua 5.1 (and LuaJIT, which reports the same version) separates finalizable
+// userdata before clearing weak tables, so an entry can outlive the object's
+// finalizer and later resolve to a userdata whose object was already
+// destroyed. Drop the entry while the object is still owned.
+inline void erase_cached(lua_State *L, const LuaTypeInfo *type,
+                         const void *obj) {
+  lua_rawgetp(L, LUA_REGISTRYINDEX, &kUdataCacheKey);
+  if (lua_isnil(L, -1)) {
+    lua_pop(L, 1);
+    return;
+  }
+  lua_rawgetp(L, -1, type);
+  if (!lua_isnil(L, -1)) {
+    lua_pushnil(L);
+    lua_rawsetp(L, -2, obj);
+  }
+  lua_pop(L, 2);
+}
+#endif
+
+inline void push_metatable(lua_State *L, const LuaTypeInfo *type) {
+  lua_rawgetp(L, LUA_REGISTRYINDEX, type);
+}
+
+inline void register_metatable(lua_State *L, const LuaTypeInfo *type) {
+  lua_pushvalue(L, -1);
+  lua_rawsetp(L, LUA_REGISTRYINDEX, type);
+}
+
+inline void *testudata(lua_State *L, int i, const LuaTypeInfo *type) {
+  void *p = lua_touserdata(L, i);
+  if (!p || !lua_getmetatable(L, i))
+    return nullptr;
+  lua_rawgetp(L, LUA_REGISTRYINDEX, type);
+  const bool match = lua_rawequal(L, -1, -2);
+  lua_pop(L, 2);
+  return match ? p : nullptr;
+}
+
+inline void *checkudata(lua_State *L, int i, const LuaTypeInfo *type) {
+  void *p = testudata(L, i, type);
+  if (!p) {
+    const char *msg = lua_pushfstring(L, "%s expected", type->name());
+    luaL_argerror(L, i, msg);
+  }
+  return p;
+}
+
+// Pushes the metatable registered for `type`, creating it if needed.
+inline void push_metatable(lua_State *L, const LuaTypeInfo *type,
+                           lua_CFunction gc) {
+  push_metatable(L, type);
+  if (!lua_isnil(L, -1))
+    return;
+  lua_pop(L, 1);
+  luaL_newmetatable(L, type->name());
+  lua_pushlightuserdata(L, (void *)type);
+  lua_rawsetp(L, -2, &kTypeFieldKey);
+  lua_pushcfunction(L, gc);
+  lua_setfield(L, -2, "__gc");
+  register_metatable(L, type);
+}
+
+}  // namespace LuaImpl
+
 //--- LuaType
 // Generic case (includes pointers)
 template<typename T>
@@ -82,7 +220,11 @@ struct LUAWRAPPER_LOCAL LuaType {
   }
 
   static int gc(lua_State *L) {
-    T *o = (T *) luaL_checkudata(L, 1, type()->name());
+    T *o = (T *)LuaImpl::checkudata(L, 1, type());
+#if LUA_VERSION_NUM == 501
+    if constexpr (LuaImpl::IsSharedPtr<T>::value)
+      LuaImpl::erase_cached(L, type(), o->get());
+#endif
     o->~T();
     return 0;
   }
@@ -118,27 +260,25 @@ struct LUAWRAPPER_LOCAL LuaType {
     if (X<T>::pushnil(L, o))
       return;
 
+    if constexpr (LuaImpl::IsSharedPtr<T>::value) {
+      if (LuaImpl::push_cached(L, type(), static_cast<const void *>(o.get())))
+        return;
+    }
     void *u = lua_newuserdata(L, sizeof(T));
     new(u) T(o);
-    luaL_getmetatable(L, type()->name());
-    if (lua_isnil(L, -1)) {
-      // If T is not registered,
-      // registers a "__gc" to prevent memory leaks.
-      lua_pop(L, 1);
-      luaL_newmetatable(L, type()->name());
-      lua_pushlightuserdata(L, (void *) type());
-      lua_setfield(L, -2, "type");
-      lua_pushcfunction(L, gc);
-      lua_setfield(L, -2, "__gc");
-    }
+    // If T is not registered, this registers a "__gc" to prevent leaks.
+    LuaImpl::push_metatable(L, type(), gc);
     lua_setmetatable(L, -2);
+    if constexpr (LuaImpl::IsSharedPtr<T>::value) {
+      LuaImpl::store_cached(L, type(), static_cast<const void *>(o.get()), -1);
+    }
   }
 
   static T &todata(lua_State *L, int i, C_State * = NULL) {
     typedef typename std::remove_const<T>::type U;
 
     if (lua_getmetatable(L, i)) {
-      lua_getfield(L, -1, "type");
+      lua_rawgetp(L, -1, &LuaImpl::kTypeFieldKey);
       auto ttype = (const LuaTypeInfo *) lua_touserdata(L, -1);
       if (ttype) {
         void *_p = lua_touserdata(L, i);
@@ -168,14 +308,15 @@ struct LuaType<T &> {
   static void pushdata(lua_State *L, T &o) {
     T **u = (T**) lua_newuserdata(L, sizeof(T *));
     *u = std::addressof(o);
-    luaL_setmetatable(L, type()->name());
+    LuaImpl::push_metatable(L, type());
+    lua_setmetatable(L, -2);
   }
 
   static T &todata(lua_State *L, int i, C_State * = NULL) {
     typedef typename std::remove_const<T>::type U;
 
     if (lua_getmetatable(L, i)) {
-      lua_getfield(L, -1, "type");
+      lua_rawgetp(L, -1, &LuaImpl::kTypeFieldKey);
       auto ttype = (const LuaTypeInfo *) lua_touserdata(L, -1);
       if (ttype) {
         void *_p = lua_touserdata(L, i);
@@ -232,7 +373,7 @@ struct LuaType<std::unique_ptr<T>> {
   }
 
   static int gc(lua_State *L) {
-    UT *o = (UT *) luaL_checkudata(L, 1, type()->name());
+    UT *o = (UT *)LuaImpl::checkudata(L, 1, type());
     o->~UT();
     return 0;
   }
@@ -245,17 +386,8 @@ struct LuaType<std::unique_ptr<T>> {
 
     void *u = lua_newuserdata(L, sizeof(UT));
     new(u) UT(std::move(o));
-    luaL_getmetatable(L, type()->name());
-    if (lua_isnil(L, -1)) {
-      // If T is not registered,
-      // registers a "__gc" to prevent memory leaks.
-      lua_pop(L, 1);
-      luaL_newmetatable(L, type()->name());
-      lua_pushlightuserdata(L, (void *) type());
-      lua_setfield(L, -2, "type");
-      lua_pushcfunction(L, gc);
-      lua_setfield(L, -2, "__gc");
-    }
+    // If T is not registered, this registers a "__gc" to prevent leaks.
+    LuaImpl::push_metatable(L, type(), gc);
     lua_setmetatable(L, -2);
   }
 };

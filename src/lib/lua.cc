@@ -19,18 +19,29 @@ namespace LuaImpl {
     return lua_gettop(L);
   }
 
+  // Pushes the metatable field `key` of the value at `i`. Returns false when
+  // the metatable or the field is absent, pushing nothing.
+  static bool push_metafield(lua_State *L, int i, const void *key) {
+    if (!lua_getmetatable(L, i))
+      return false;
+    lua_rawgetp(L, -1, key);
+    lua_remove(L, -2);
+    if (!lua_isnil(L, -1))
+      return true;
+    lua_pop(L, 1);
+    return false;
+  }
+
   static int index(lua_State *L) {
-    if (luaL_getmetafield(L, 1, "methods") != LUA_TNIL) {
+    if (push_metafield(L, 1, &kMethodsKey)) {
       lua_pushvalue(L, 2);
       lua_rawget(L, -2);
-      if (!lua_isnil(L, -1)) {
+      if (!lua_isnil(L, -1))
         return 1;
-      } else {
-        lua_pop(L, 1);
-      }
+      lua_pop(L, 2);  // value, methods
     }
 
-    if (luaL_getmetafield(L, 1, "vars_get") != LUA_TNIL) {
+    if (push_metafield(L, 1, &kVarsGetKey)) {
       lua_pushvalue(L, 2);
       lua_rawget(L, -2);
       if (!lua_isnil(L, -1)) {
@@ -41,12 +52,13 @@ namespace LuaImpl {
           return f(L);
         }
       }
+      lua_pop(L, 1);  // getters
     }
     return 0;
   }
 
   static int newindex(lua_State *L) {
-    if (luaL_getmetafield(L, 1, "vars_set") != LUA_TNIL) {
+    if (push_metafield(L, 1, &kVarsSetKey)) {
       lua_pushvalue(L, 2);
       lua_rawget(L, -2);
       if (!lua_isnil(L, -1)) {
@@ -57,6 +69,7 @@ namespace LuaImpl {
           return f(L);
         }
       }
+      lua_pop(L, 1);  // setters
     }
     return 0;
   }
@@ -346,23 +359,24 @@ void lua_export_type(lua_State *L,
 
   luaL_newmetatable(L, type->name());
   lua_pushlightuserdata(L, (void *) type);
-  lua_setfield(L, -2, "type");
+  lua_rawsetp(L, -2, &LuaImpl::kTypeFieldKey);
   if (gc) {
     lua_pushcfunction(L, gc);
     lua_setfield(L, -2, "__gc");
   }
   lua_createtable(L, 0, 0);
   luaL_setfuncs(L, methods, 0);
-  lua_setfield(L, -2, "methods");
+  lua_rawsetp(L, -2, &LuaImpl::kMethodsKey);
   lua_createtable(L, 0, 0);
   luaL_setfuncs(L, vars_get, 0);
-  lua_setfield(L, -2, "vars_get");
+  lua_rawsetp(L, -2, &LuaImpl::kVarsGetKey);
   lua_createtable(L, 0, 0);
   luaL_setfuncs(L, vars_set, 0);
-  lua_setfield(L, -2, "vars_set");
+  lua_rawsetp(L, -2, &LuaImpl::kVarsSetKey);
   lua_pushcfunction(L, LuaImpl::index);
   lua_setfield(L, -2, "__index");
   lua_pushcfunction(L, LuaImpl::newindex);
   lua_setfield(L, -2, "__newindex");
+  LuaImpl::register_metatable(L, type);
   lua_pop(L, 1);
 }
