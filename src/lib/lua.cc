@@ -19,18 +19,29 @@ namespace LuaImpl {
     return lua_gettop(L);
   }
 
+  // Pushes the metatable field `key` of the value at `i`. Returns false when
+  // the metatable or the field is absent, pushing nothing.
+  static bool push_metafield(lua_State *L, int i, const void *key) {
+    if (!lua_getmetatable(L, i))
+      return false;
+    lua_rawgetp(L, -1, key);
+    lua_remove(L, -2);
+    if (!lua_isnil(L, -1))
+      return true;
+    lua_pop(L, 1);
+    return false;
+  }
+
   static int index(lua_State *L) {
-    if (luaL_getmetafield(L, 1, "methods") != LUA_TNIL) {
+    if (push_metafield(L, 1, &kMethodsKey)) {
       lua_pushvalue(L, 2);
       lua_rawget(L, -2);
-      if (!lua_isnil(L, -1)) {
+      if (!lua_isnil(L, -1))
         return 1;
-      } else {
-        lua_pop(L, 1);
-      }
+      lua_pop(L, 2);  // value, methods
     }
 
-    if (luaL_getmetafield(L, 1, "vars_get") != LUA_TNIL) {
+    if (push_metafield(L, 1, &kVarsGetKey)) {
       lua_pushvalue(L, 2);
       lua_rawget(L, -2);
       if (!lua_isnil(L, -1)) {
@@ -41,12 +52,13 @@ namespace LuaImpl {
           return f(L);
         }
       }
+      lua_pop(L, 1);  // getters
     }
     return 0;
   }
 
   static int newindex(lua_State *L) {
-    if (luaL_getmetafield(L, 1, "vars_set") != LUA_TNIL) {
+    if (push_metafield(L, 1, &kVarsSetKey)) {
       lua_pushvalue(L, 2);
       lua_rawget(L, -2);
       if (!lua_isnil(L, -1)) {
@@ -57,6 +69,7 @@ namespace LuaImpl {
           return f(L);
         }
       }
+      lua_pop(L, 1);  // setters
     }
     return 0;
   }
@@ -265,26 +278,58 @@ std::shared_ptr<LuaObj> Lua::getglobal(const std::string &v) {
   return o;
 }
 
-void Lua::gc() {
-  // 关闭 Lua 状态时（Lua::~Lua -> lua_close）GC 已在运行：此处再调就是对正在跑的 GC
-  // 的重入调用，Lua 5.3 的 GC 状态机会活锁（进程 100% CPU、lua_close 永不返回）。
-  // 守卫放在这里而不是各调用点——所有 GC 驱动都经过这两个函数（单一咽喉点）。
+int Lua::gc_step_kb(int kb) {
+  // 关闭 Lua 状态时 GC 已由 lua_close 驱动，重入会让某些版本的 GC 活锁。
   if (closing_) {
-    return;
-  }
-  lua_gc(L_, LUA_GCCOLLECT, 0);
-}
-
-void Lua::gc_step(int kb) {
-  if (closing_) {
-    return;
+    return 0;
   }
 #if LUA_VERSION_NUM >= 505
   // Lua 5.5 reads a size_t in bytes; earlier versions read an int in KiB.
-  lua_gc(L_, LUA_GCSTEP, kb > 0 ? static_cast<size_t>(kb) * 1024 : size_t{0});
+  return lua_gc(L_, LUA_GCSTEP,
+                kb > 0 ? static_cast<size_t>(kb) * 1024 : size_t{0});
 #else
-  lua_gc(L_, LUA_GCSTEP, kb);
+  return lua_gc(L_, LUA_GCSTEP, kb);
 #endif
+}
+
+// Keep the Lua heap near its live-set estimate by driving bounded incremental
+// steps at safe points instead of collecting on object destruction.
+void Lua::gc_tick() {
+  if (closing_) {
+    return;
+  }
+  const int heap_kb = lua_gc(L_, LUA_GCCOUNT, 0);
+  if (heap_kb <= 0) {
+    return;
+  }
+  if (gc_live_kb_ == 0) {
+    gc_live_kb_ = heap_kb;
+    return;
+  }
+  // Safety valve for scripts that pin a large amount of data: the pacer only
+  // bounds garbage, so a runaway live set would otherwise grow without limit.
+  constexpr long kHardLimitPercent = 400;
+  if (heap_kb > gc_live_kb_ * kHardLimitPercent / 100) {
+    lua_gc(L_, LUA_GCCOLLECT, 0);
+    const int live_kb = lua_gc(L_, LUA_GCCOUNT, 0);
+    if (live_kb > 0) {
+      gc_live_kb_ = live_kb;
+    }
+    return;
+  }
+
+  constexpr long kTargetPercent = 200;
+  constexpr long kSlackKb = 32;
+  constexpr int kStepKb = 4;
+  if (heap_kb <= gc_live_kb_ * kTargetPercent / 100 + kSlackKb) {
+    return;
+  }
+  if (gc_step_kb(kStepKb) == 1) {
+    const int live_kb = lua_gc(L_, LUA_GCCOUNT, 0);
+    if (live_kb > 0) {
+      gc_live_kb_ = live_kb;
+    }
+  }
 }
 
 LuaObj::LuaObj(lua_State *L, int i) : L_(L) {
@@ -314,23 +359,24 @@ void lua_export_type(lua_State *L,
 
   luaL_newmetatable(L, type->name());
   lua_pushlightuserdata(L, (void *) type);
-  lua_setfield(L, -2, "type");
+  lua_rawsetp(L, -2, &LuaImpl::kTypeFieldKey);
   if (gc) {
     lua_pushcfunction(L, gc);
     lua_setfield(L, -2, "__gc");
   }
   lua_createtable(L, 0, 0);
   luaL_setfuncs(L, methods, 0);
-  lua_setfield(L, -2, "methods");
+  lua_rawsetp(L, -2, &LuaImpl::kMethodsKey);
   lua_createtable(L, 0, 0);
   luaL_setfuncs(L, vars_get, 0);
-  lua_setfield(L, -2, "vars_get");
+  lua_rawsetp(L, -2, &LuaImpl::kVarsGetKey);
   lua_createtable(L, 0, 0);
   luaL_setfuncs(L, vars_set, 0);
-  lua_setfield(L, -2, "vars_set");
+  lua_rawsetp(L, -2, &LuaImpl::kVarsSetKey);
   lua_pushcfunction(L, LuaImpl::index);
   lua_setfield(L, -2, "__index");
   lua_pushcfunction(L, LuaImpl::newindex);
   lua_setfield(L, -2, "__newindex");
+  LuaImpl::register_metatable(L, type);
   lua_pop(L, 1);
 }

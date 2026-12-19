@@ -1,6 +1,5 @@
 #include "lib/lua_templates.h"
 #include "lua_gears.h"
-#include <atomic>
 #include <vector>
 #include <sstream>
 
@@ -21,16 +20,6 @@ bool LuaTranslation::Next() {
   } else {
     c_ = r.get();
     return true;
-  }
-}
-
-LuaTranslation::~LuaTranslation() {
-  static std::atomic<unsigned int> counter {0};
-  int c = counter.fetch_add(1, std::memory_order_relaxed);
-  if (c % 256 == 0) {
-    lua_->gc();
-  } else {
-    lua_->gc_step(32);
   }
 }
 
