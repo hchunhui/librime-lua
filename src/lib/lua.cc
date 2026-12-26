@@ -265,26 +265,58 @@ std::shared_ptr<LuaObj> Lua::getglobal(const std::string &v) {
   return o;
 }
 
-void Lua::gc() {
-  // 关闭 Lua 状态时（Lua::~Lua -> lua_close）GC 已在运行：此处再调就是对正在跑的 GC
-  // 的重入调用，Lua 5.3 的 GC 状态机会活锁（进程 100% CPU、lua_close 永不返回）。
-  // 守卫放在这里而不是各调用点——所有 GC 驱动都经过这两个函数（单一咽喉点）。
+int Lua::gc_step_kb(int kb) {
+  // 关闭 Lua 状态时 GC 已由 lua_close 驱动，重入会让某些版本的 GC 活锁。
   if (closing_) {
-    return;
-  }
-  lua_gc(L_, LUA_GCCOLLECT, 0);
-}
-
-void Lua::gc_step(int kb) {
-  if (closing_) {
-    return;
+    return 0;
   }
 #if LUA_VERSION_NUM >= 505
   // Lua 5.5 reads a size_t in bytes; earlier versions read an int in KiB.
-  lua_gc(L_, LUA_GCSTEP, kb > 0 ? static_cast<size_t>(kb) * 1024 : size_t{0});
+  return lua_gc(L_, LUA_GCSTEP,
+                kb > 0 ? static_cast<size_t>(kb) * 1024 : size_t{0});
 #else
-  lua_gc(L_, LUA_GCSTEP, kb);
+  return lua_gc(L_, LUA_GCSTEP, kb);
 #endif
+}
+
+// Keep the Lua heap near its live-set estimate by driving bounded incremental
+// steps at safe points instead of collecting on object destruction.
+void Lua::gc_tick() {
+  if (closing_) {
+    return;
+  }
+  const int heap_kb = lua_gc(L_, LUA_GCCOUNT, 0);
+  if (heap_kb <= 0) {
+    return;
+  }
+  if (gc_live_kb_ == 0) {
+    gc_live_kb_ = heap_kb;
+    return;
+  }
+  // Safety valve for scripts that pin a large amount of data: the pacer only
+  // bounds garbage, so a runaway live set would otherwise grow without limit.
+  constexpr long kHardLimitPercent = 400;
+  if (heap_kb > gc_live_kb_ * kHardLimitPercent / 100) {
+    lua_gc(L_, LUA_GCCOLLECT, 0);
+    const int live_kb = lua_gc(L_, LUA_GCCOUNT, 0);
+    if (live_kb > 0) {
+      gc_live_kb_ = live_kb;
+    }
+    return;
+  }
+
+  constexpr long kTargetPercent = 200;
+  constexpr long kSlackKb = 32;
+  constexpr int kStepKb = 4;
+  if (heap_kb <= gc_live_kb_ * kTargetPercent / 100 + kSlackKb) {
+    return;
+  }
+  if (gc_step_kb(kStepKb) == 1) {
+    const int live_kb = lua_gc(L_, LUA_GCCOUNT, 0);
+    if (live_kb > 0) {
+      gc_live_kb_ = live_kb;
+    }
+  }
 }
 
 LuaObj::LuaObj(lua_State *L, int i) : L_(L) {

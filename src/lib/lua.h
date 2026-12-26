@@ -34,9 +34,6 @@ public:
 
   std::shared_ptr<LuaObj> newthreadx(lua_State *L, int nargs);
 
-  void gc();
-  void gc_step(int kb);
-
   template <typename ... I>
   std::shared_ptr<LuaObj> newthread(I ... input);
 
@@ -53,9 +50,13 @@ public:
 
   static Lua *from_state(lua_State *L);
 private:
+  void gc_tick();
+  int gc_step_kb(int kb);
+
   lua_State *L_;
-  // 析构期间为真（此时 lua_close 内部的 GC 正在跑，见 lua.cc 的两个守卫）
+  // 析构期间为真，避免 lua_close 内部的 GC 被重入调用
   bool closing_ = false;
+  long gc_live_kb_ = 0;
 };
 
 namespace LuaImpl {
