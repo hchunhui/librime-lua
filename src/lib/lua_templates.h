@@ -5,6 +5,7 @@
 #include <typeinfo>
 #include <vector>
 #include <set>
+#include <cstdlib>
 #include <cstring>
 
 #ifdef __GNUC__
