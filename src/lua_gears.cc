@@ -36,10 +36,8 @@ static std::vector<std::string> split_string(const std::string& str, const std::
 }
 static bool sub_module_init(lua_State *L, const Ticket &t,
                             const std::vector<std::string>& vec_klass) {
-  size_t vec_klass_sz= vec_klass.size();
-  for (size_t index=1 ;index < vec_klass_sz; index++) {
-    lua_getfield(L, -1, vec_klass.at(index).c_str() );
-    if ( index < vec_klass_sz-1 && lua_type(L, -1) != LUA_TTABLE ) {
+  for (size_t index = 0; index + 1 < vec_klass.size(); ++index) {
+    if (!lua_istable(L, -1)) {
       std::ostringstream ostr;
       ostr << "Lua Compoment of initialize  error:("
         << " klass: " << t.klass
@@ -50,9 +48,9 @@ static bool sub_module_init(lua_State *L, const Ticket &t,
         << " ): " << "type error expect table ";
       LOG(ERROR) << ostr.str();
 
-      LuaType<string>::pushdata(L, ostr.str());
       return false;
     }
+    lua_getfield(L, -1, vec_klass.at(index + 1).c_str());
   }
   return true;
 }
