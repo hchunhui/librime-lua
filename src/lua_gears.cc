@@ -7,6 +7,7 @@ namespace rime {
 
 //--- LuaTranslation
 bool LuaTranslation::Next() {
+  consumed_ = false;
   if (exhausted()) {
     return false;
   }
