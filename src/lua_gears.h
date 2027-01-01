@@ -24,10 +24,27 @@ public:
     return c_;
   }
 
+  void NextIfConsumed() {
+    if (consumed_)
+      Next();
+  }
+
+  an<Candidate> Consume() {
+    NextIfConsumed();
+    if (exhausted())
+      return nullptr;
+    consumed_ = true;
+    return Peek();
+  }
+
 private:
   Lua *lua_;
   an<Candidate> c_;
   an<LuaObj> f_;
+
+  // The current candidate has been consumed by a Lua iterator,
+  // but the underlying Translation has not advanced yet.
+  bool consumed_ = false;
 };
 
 class LuaFilter : public Filter, TagMatching {

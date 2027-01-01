@@ -384,7 +384,20 @@ namespace TranslationReg {
     return 1;
   }
 
+  bool exhausted(T &t) {
+    if (auto lt = dynamic_cast<LuaTranslation *>(&t))
+      lt->NextIfConsumed();
+    return t.exhausted();
+  }
+
   optional<an<Candidate>> next(T &t) {
+    if (auto lt = dynamic_cast<LuaTranslation *>(&t)) {
+      auto c = lt->Consume();
+      if (!c)
+        return {};
+      return c;
+    }
+
     if (t.exhausted())
       return {};
 
@@ -410,7 +423,7 @@ namespace TranslationReg {
   };
 
   static const luaL_Reg vars_get[] = {
-    {"exhausted", WRAPMEM(T, exhausted)},
+    {"exhausted", WRAP(exhausted)},
     { NULL, NULL },
   };
 
