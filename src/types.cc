@@ -1600,22 +1600,37 @@ namespace KeyEventNotifierReg {
 }
 
 namespace LogReg {
-  void info(const string &s) {
-    LOG(INFO) << s;
+  int raw_info(lua_State *L) {
+    lua_Debug ar;
+    if ( lua_toboolean(L, 2) && lua_getstack(L, 1, &ar) && lua_getinfo(L, "Sl", &ar) )
+      LOG(INFO) << "[" << ar.short_src <<":" << ar.currentline << ":" << ar.what <<"] :" << lua_tostring(L, 1);
+    else
+      LOG(INFO) << lua_tostring(L, 1);
+    return 0;
   }
 
-  void warning(const string &s) {
-    LOG(WARNING) << s;
+  int raw_warning(lua_State *L) {
+    lua_Debug ar;
+    if ( lua_toboolean(L, 2) && lua_getstack(L, 1, &ar) && lua_getinfo(L, "Sl", &ar) )
+      LOG(WARNING) << "[" << ar.short_src <<":" << ar.currentline << ":" << ar.what <<"] :" << lua_tostring(L, 1);
+    else
+      LOG(WARNING) << lua_tostring(L, 1);
+    return 0;
   }
 
-  void error(const string &s) {
-    LOG(ERROR) << s;
+  int raw_error(lua_State *L) {
+    lua_Debug ar;
+    if ( lua_toboolean(L, 2) && lua_getstack(L, 1, &ar) && lua_getinfo(L, "Sl", &ar) )
+      LOG(ERROR) << "[" << ar.short_src <<":" << ar.currentline << ":" << ar.what <<"] :" << lua_tostring(L, 1);
+    else
+      LOG(ERROR) << lua_tostring(L, 1);
+    return 0;
   }
 
   static const luaL_Reg funcs[] = {
-    { "info", WRAP(info) },
-    { "warning", WRAP(warning) },
-    { "error", WRAP(error) },
+    { "info", (raw_info) },
+    { "warning", (raw_warning) },
+    { "error", (raw_error) },
     { NULL, NULL },
   };
 
